@@ -724,6 +724,17 @@ ENGINE_CHOICES = [
     ("Bing（语法已失效）", "bing"),
 ]
 
+# 默认只扫 PDF 和 HTML：
+#   - 绝大多数含个人信息的公示表是 PDF，网页表格是 HTML
+#   - xlsx 在公网上极其少见，却要额外消耗 1/3 的请求配额
+#   - 百度对高频请求容忍度很低，减类型是最有效的降频手段
+DEFAULT_FILE_TYPES = ("pdf", "html")
+ALL_FILE_TYPES = ("pdf", "html", "xlsx")
+
+# 每次请求之间的等待区间（秒），可按引擎调整
+REQUEST_DELAY = (8.0, 15.0)
+REQUEST_DELAY_FAST = (1.5, 3.0)
+
 # 各引擎的 site: 语法是否还能正常工作
 ENGINE_SITE_WORKS = {"google": True, "baidu": True, "bing": False}
 
@@ -996,6 +1007,8 @@ async def search_worker(context, file_type: str, domain: str, pages: int, downlo
                      ["document", "script", "xhr", "fetch"] else route.continue_())
     tasks = []
     loop = asyncio.get_running_loop()
+    # 百度反爬最狠，放慢节奏；Google 可以快一些
+    delay = REQUEST_DELAY if engine == "baidu" else REQUEST_DELAY_FAST
 
     for keyword in search_keywords:
         await asyncio.sleep(0)
@@ -1044,9 +1057,10 @@ async def search_worker(context, file_type: str, domain: str, pages: int, downlo
             if not current_tasks and page_had_results:
                 logger.info(f"ℹ️  第{page_num+1}页结果均被过滤，继续翻页...")
             tasks.extend(current_tasks)
-            await asyncio.sleep(random.uniform(1.5, 3))
+            # 页面之间也拉长间隔，减少触发反爬的概率
+            await asyncio.sleep(random.uniform(*delay))
 
-        await asyncio.sleep(random.uniform(1.0, 2.0))
+        await asyncio.sleep(random.uniform(*delay))
 
     await page.close()
     if tasks:
@@ -1054,7 +1068,8 @@ async def search_worker(context, file_type: str, domain: str, pages: int, downlo
 
 
 async def scan_domain(browser, domain: str, pages: int, show_browser: bool, proxy: str,
-                      collect_contacts: bool, engine: str = "google", use_scrapling: bool = True):
+                      collect_contacts: bool, engine: str = "google", use_scrapling: bool = True,
+                      file_types=None):
     logger.info(f"\n{'='*20} 开始扫描域名: {domain} {'='*20}")
     download_dir = BASE_DIR / "downloads" / domain
     sensitive_base_dir = RESULTS_ROOT / domain
@@ -1086,7 +1101,7 @@ async def scan_domain(browser, domain: str, pages: int, show_browser: bool, prox
                           phone_email_dir, file_counter_domain, processed_urls_domain,
                           processed_phone_email, processed_content_hashes, collect_contacts,
                           current_search_keywords, engine, use_scrapling, show_browser, proxy)
-            for ft in ("pdf", "xlsx", "html")
+            for ft in (file_types or DEFAULT_FILE_TYPES)
         ]
         await asyncio.gather(*search_tasks, return_exceptions=True)
         await context.close()
@@ -1155,7 +1170,8 @@ async def launch_browser(p, show_browser: bool, proxy: str, browser_pref: str):
 
 
 async def async_main_logic(target_domains, pages, show_browser, proxy, collect_contacts,
-                           browser_pref="auto", engine="google", use_scrapling=True):
+                           browser_pref="auto", engine="google", use_scrapling=True,
+                           file_types=None):
     async with async_playwright() as p:
         try:
             browser = await launch_browser(p, show_browser, proxy, browser_pref)
@@ -1168,13 +1184,14 @@ async def async_main_logic(target_domains, pages, show_browser, proxy, collect_c
             except Exception as install_e:  # noqa: BLE001
                 logger.critical(f"提示安装失败: {install_e}")
             return
-        logger.info(f"开始扫描（引擎: {engine}，每个关键词最多 {pages} 页）...")
+        fts = file_types or DEFAULT_FILE_TYPES
+        logger.info(f"开始扫描（引擎: {engine}，类型: {'/'.join(fts)}，每个关键词最多 {pages} 页）...")
         if not ENGINE_SITE_WORKS.get(engine, True):
             logger.warning(f"⚠️ {engine} 的 site: 语法已失效，将改用「域名当关键词」模式，结果依赖本地域名过滤")
         for domain in target_domains:
             await asyncio.sleep(0)
             await scan_domain(browser, domain, pages, show_browser, proxy, collect_contacts,
-                              engine, use_scrapling)
+                              engine, use_scrapling, file_types)
         await browser.close()
         logger.info("浏览器已关闭")
     print_final_report()
@@ -1451,6 +1468,21 @@ class App(ttk.Window):
         self.scrapling_check = ttk.Checkbutton(options_frame, text="反爬绕过 (Scrapling)", variable=self.scrapling_var, bootstyle="round-toggle")
         self.scrapling_check.grid(row=1, column=6, columnspan=3, padx=(0, 15), pady=(8, 0), sticky='w')
 
+        # --- 第三行：文件类型 ---
+        ttk.Label(options_frame, text="文件类型:", style='White.TLabel').grid(row=2, column=0, sticky='w', pady=(8, 0))
+        self.ft_vars = {}
+        ft_labels = {"pdf": "PDF", "html": "HTML", "xlsx": "Excel"}
+        for idx, ft in enumerate(ALL_FILE_TYPES):
+            var = tk.BooleanVar(value=(ft in DEFAULT_FILE_TYPES))
+            self.ft_vars[ft] = var
+            cb = ttk.Checkbutton(options_frame, text=ft_labels[ft], variable=var)
+            cb.grid(row=2, column=1 + idx, sticky='w', padx=(5, 10), pady=(8, 0))
+        ttk.Label(
+            options_frame,
+            text="（默认只扫 PDF + HTML：xlsx 公网少见，少扫一类可显著降低被封概率）",
+            style='White.TLabel', font=(FONT_UI, 10)
+        ).grid(row=2, column=4, columnspan=6, sticky='w', padx=(5, 0), pady=(8, 0))
+
         log_frame = ttk.Labelframe(main_frame, text=f"日志输出   ·   结果目录: {RESULTS_ROOT}", padding="10", style='White.TLabelframe')
         log_frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
         log_frame.grid_rowconfigure(0, weight=1)
@@ -1595,6 +1627,10 @@ class App(ttk.Window):
                 return value
         return "google"
 
+    def _selected_file_types(self):
+        picked = [ft for ft, var in self.ft_vars.items() if var.get()]
+        return picked or list(DEFAULT_FILE_TYPES)
+
     def start_scan(self):
         target_domains = self.get_targets()
         if not target_domains:
@@ -1626,6 +1662,7 @@ class App(ttk.Window):
                 self._selected_browser_pref(),
                 self._selected_engine(),
                 self.scrapling_var.get(),
+                self._selected_file_types(),
             ),
             daemon=True
         )
@@ -1644,14 +1681,14 @@ class App(ttk.Window):
             task.cancel()
 
     def run_async_scan(self, domains, pages, show_browser, proxy, collect_contacts,
-                       browser_pref, engine, use_scrapling):
+                       browser_pref, engine, use_scrapling, file_types=None):
         was_cancelled = False
         self.scan_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.scan_loop)
         try:
             self.scan_loop.run_until_complete(
                 async_main_logic(domains, pages, show_browser, proxy, collect_contacts,
-                                 browser_pref, engine, use_scrapling)
+                                 browser_pref, engine, use_scrapling, file_types)
             )
         except asyncio.CancelledError:
             was_cancelled = True
