@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# 运行时产物（扫描结果不应进仓库）
+firscan/
+FirScan-Results/
+*.log
