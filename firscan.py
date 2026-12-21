@@ -242,6 +242,55 @@ def make_dark_text(master, font, height=None, **kwargs):
     return widget
 
 
+def normalize_domain(raw: str) -> str:
+    """把用户输入的目标统一规范化成裸域名。
+
+    支持粘贴完整 URL、带路径、带 #/ 路由、带端口、带协议头：
+        https://my.sias.edu.cn/portal-pc/pc/sias/index.html#/  ->  my.sias.edu.cn
+        http://Example.EDU.cn:8080/a/b                          ->  example.edu.cn
+        my.sias.edu.cn                                          ->  my.sias.edu.cn
+
+    原版直接拿用户输入拼 site: 语法并做 netloc.endswith() 判断，
+    粘贴完整 URL 时搜索语法失效（site:https://... 无结果），
+    且 endswith 判断会让 evil-my.sias.edu.cn 通过（域名伪造）。
+    """
+    s = (raw or "").strip()
+    if not s:
+        return ""
+
+    # 去掉协议前缀（含 // 开头）
+    s = re.sub(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', '', s)
+    if s.startswith('//'):
+        s = s[2:]
+
+    # 截掉路径 / 查询 / 锚点
+    for sep in ('/', '?', '#'):
+        idx = s.find(sep)
+        if idx != -1:
+            s = s[:idx]
+
+    # 去掉 userinfo 和端口
+    if '@' in s:
+        s = s.rsplit('@', 1)[1]
+    s = re.sub(r':\d+$', '', s)
+
+    return s.strip().strip('.').lower()
+
+
+def host_matches_domain(host: str, domain: str) -> bool:
+    """判断 host 是否属于 domain（含子域名），且不会误判伪造域名。
+
+    my.sias.edu.cn  -> sias.edu.cn        True
+    sias.edu.cn     -> sias.edu.cn        True
+    evil-sias.edu.cn -> sias.edu.cn       False   （原版 endswith 会误判为 True）
+    """
+    host = (host or "").lower().strip('.')
+    domain = (domain or "").lower().strip('.')
+    if not host or not domain:
+        return False
+    return host == domain or host.endswith('.' + domain)
+
+
 def check_title_is_relevant(title: str) -> bool:
     return any(keyword in title for keyword in TITLE_FILTER_KEYWORDS)
 
@@ -660,103 +709,336 @@ async def download_and_analyze(url: str, title: str, domain: str, download_dir: 
             )
 
 
+# ============================================================================
+# ==                          搜索引擎抽象层                                  ==
+# ============================================================================
+# 2026 年实测：
+#   Bing   —— site: 语法已彻底失效（连 site:example.com 都返回无关结果），不可用
+#   百度   —— site: 语法有效，但有反爬，需 StealthyFetcher 绕过
+#   Google —— site: 语法有效，直连可用（国内网络可能需要代理）
+# 因此默认引擎为 Google，百度作为备选，Bing 保留但标记为不推荐。
+
+ENGINE_CHOICES = [
+    ("Google（推荐）", "google"),
+    ("百度（需 Scrapling）", "baidu"),
+    ("Bing（语法已失效）", "bing"),
+]
+
+# 各引擎的 site: 语法是否还能正常工作
+ENGINE_SITE_WORKS = {"google": True, "baidu": True, "bing": False}
+
+UA_DESKTOP = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+
+def build_query(engine: str, domain: str, keyword: str, file_type: str) -> str:
+    """构造搜索语句。
+
+    site: 失效的引擎（Bing）改为把域名当普通关键词 —— 实测这样反而能搜到目标域。
+    """
+    if ENGINE_SITE_WORKS.get(engine, True):
+        return f'site:{domain} intext:"{keyword}" filetype:{file_type}'
+    # 降级：域名当普通关键词，靠 host 过滤兜底
+    return f'{domain} "{keyword}" filetype:{file_type}'
+
+
+def engine_search_url(engine: str, query: str, page_num: int) -> str:
+    from urllib.parse import quote
+    q = quote(query)
+    if engine == "google":
+        return f"https://www.google.com/search?q={q}&num=20&start={page_num * 10}"
+    if engine == "baidu":
+        return f"https://www.baidu.com/s?wd={q}&pn={page_num * 10}"
+    # bing
+    return f"https://www.bing.com/search?q={q}&first={page_num * 10 + 1}"
+
+
+async def fetch_search_page_playwright(page, engine: str, query: str, page_num: int):
+    """用已有的 Playwright page 打开搜索结果页。"""
+    url = engine_search_url(engine, query, page_num)
+    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    await asyncio.sleep(random.uniform(2.0, 3.5))
+    return page
+
+
+BROWSER_PROFILE_DIR = CONFIG_DIR / "browser_profile"
+
+
+def is_blocked_page(text: str) -> bool:
+    """判断返回的是不是反爬验证页而不是真实结果。"""
+    markers = (
+        "安全验证", "验证码", "拖动滑块", "异常流量", "unusual traffic",
+        "not a robot", "captcha", "人机验证", "确认这些请求是由您",
+    )
+    low = (text or "").lower()
+    return any(m.lower() in low for m in markers)
+
+
+def fetch_search_page_scrapling(engine: str, query: str, page_num: int, proxy: str = "",
+                                headless: bool = True):
+    """用 Scrapling 的 StealthyFetcher 抓搜索结果页。
+
+    相比裸 Playwright，这里额外做了：
+      - 持久化浏览器 profile（保留 Cookie / 指纹，显著降低被拦概率）
+      - 自动重试
+      - 失败时抛出明确异常，让上层记录「被反爬拦截」而不是静默 0 结果
+    """
+    from scrapling.fetchers import StealthyFetcher
+
+    url = engine_search_url(engine, query, page_num)
+    BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+
+    kwargs = dict(
+        headless=headless,
+        network_idle=True,
+        timeout=60000,
+        user_data_dir=str(BROWSER_PROFILE_DIR),
+        retries=2,
+        retry_delay=3,
+        locale="zh-CN",
+        wait=2000,
+    )
+    if proxy:
+        kwargs["proxy"] = proxy
+
+    resp = StealthyFetcher.fetch(url, **kwargs)
+
+    text = resp.get_all_text() or ""
+    if is_blocked_page(text):
+        raise RuntimeError(
+            f"{engine} 返回了反爬验证页（IP 可能已被标记）。"
+            "建议配置代理，或稍后重试。"
+        )
+    return resp
+
+
+def parse_scrapling_results(resp, engine: str) -> list:
+    """从 Scrapling 的响应里提取 (title, href, snippet)。"""
+    out = []
+    if engine == "baidu":
+        for h3 in resp.css('h3'):
+            a = h3.css_first('a')
+            if not a:
+                continue
+            href = a.attrib.get('href', '')
+            title = h3.get_all_text().strip()
+            if href and title:
+                out.append((title, href, title))
+    else:  # google
+        for h3 in resp.css('h3'):
+            parent = h3.parent
+            href = ''
+            try:
+                a = h3.css_first('xpath=ancestor::a[1]')
+                if a:
+                    href = a.attrib.get('href', '')
+            except Exception:  # noqa: BLE001
+                pass
+            title = h3.get_all_text().strip()
+            if href and title:
+                out.append((title, href, title))
+    return out
+
+
+async def resolve_redirect(page, href: str) -> str:
+    """百度/Google 的结果链接是跳转链接，解析出真实 URL。"""
+    if not href:
+        return ""
+    low = href.lower()
+    if "baidu.com/link" in low or "google.com/url" in low:
+        try:
+            await page.goto(href, wait_until="domcontentloaded", timeout=20000)
+            return page.url
+        except Exception:  # noqa: BLE001
+            return ""
+    return href
+
+
+async def _handle_result(page, title: str, href: str, snippet: str, domain: str,
+                         download_dir: Path, id_card_dir: Path, student_id_dir: Path,
+                         phone_email_dir: Path, file_counter_state: dict, processed_urls: set,
+                         processed_phone_email: set, processed_content_hashes: set,
+                         collect_contacts: bool, tasks: list):
+    """对一个搜索结果做域名校验 → 过滤 → 投递下载任务。"""
+    if not href:
+        return
+    # 跳转链接需要先解析真实地址（百度/Google）
+    if "baidu.com/link" in href.lower() or "google.com/url" in href.lower():
+        real = await resolve_redirect(page, href)
+        if not real:
+            return
+        href = real
+
+    host = urlparse(href).netloc
+    if not host_matches_domain(host, domain):
+        logger.debug(f"跳过非目标域: {host} (目标 {domain})")
+        return
+    if check_blacklist(title, snippet):
+        logger.debug(f"跳过黑名单内容: {title[:40]}")
+        return
+    if not (check_title_is_relevant(title) or check_content_is_relevant(snippet)):
+        logger.debug(f"不满足白名单规则，跳过: {title[:40]}")
+        return
+    with report_lock:
+        if href in processed_urls:
+            return
+        processed_urls.add(href)
+    logger.warning(f"🎯 命中 [{domain}]: {title[:60]}")
+    tasks.append(asyncio.create_task(
+        download_and_analyze(href, title, domain, download_dir, id_card_dir, student_id_dir,
+                             phone_email_dir, file_counter_state, processed_phone_email,
+                             processed_content_hashes, collect_contacts)
+    ))
+
+
 async def extract_results_from_page(page, domain: str, download_dir: Path, id_card_dir: Path,
                                     student_id_dir: Path, phone_email_dir: Path, file_counter_state: dict,
                                     processed_urls: set, processed_phone_email: set,
-                                    processed_content_hashes: set, collect_contacts: bool):
-    tasks, page_had_results = [], False
+                                    processed_content_hashes: set, collect_contacts: bool,
+                                    engine: str = "google"):
+    """从搜索引擎结果页提取条目（Playwright 路径）。"""
+    tasks = []
+    # 各引擎的结果容器
+    selectors = {
+        "google": "//div[@data-hveid]//h3 | //h3",
+        "baidu": "//h3",
+        "bing": "//li[@class='b_algo']",
+    }
+    sel = selectors.get(engine, "//h3")
     try:
-        await page.wait_for_selector("//li[@class='b_algo']", timeout=15000)
-        page_had_results = True
+        await page.wait_for_selector(sel, timeout=15000)
     except PlaywrightError:
-        logger.info("页面上未找到任何结果 (class='b_algo')，可能出现人机验证或无结果。")
+        logger.info(f"页面上未找到结果元素（{engine}），可能触发人机验证或无结果。")
         return [], False
-    results = await page.locator("//li[@class='b_algo']").all()
-    for result in results:
+
+    if engine == "bing":
+        results = await page.locator("//li[@class='b_algo']").all()
+        for result in results:
+            try:
+                title_elem = result.locator("h2 a").first
+                href = await title_elem.get_attribute('href', timeout=5000)
+                title = await title_elem.inner_text(timeout=5000)
+                snippet = await result.inner_text(timeout=5000)
+                await _handle_result(page, title, href, snippet, domain, download_dir, id_card_dir,
+                                     student_id_dir, phone_email_dir, file_counter_state,
+                                     processed_urls, processed_phone_email, processed_content_hashes,
+                                     collect_contacts, tasks)
+            except PlaywrightError as e:
+                logger.error(f"处理单个搜索结果时失败: {e.name}")
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"处理结果时发生未知错误: {e}")
+        return tasks, True
+
+    # Google / 百度：h3 是标题，链接在祖先 a 上
+    hs = await page.locator(sel).all()
+    seen_titles = set()
+    for h in hs:
         try:
-            title_elem = result.locator("h2 a").first
-            href = await title_elem.get_attribute('href', timeout=5000)
-            if not href or not urlparse(href).netloc.endswith(domain):
+            title = (await h.inner_text(timeout=5000)).strip()
+            if not title or title in seen_titles:
                 continue
-            title = await title_elem.inner_text(timeout=5000)
-            snippet = await result.inner_text(timeout=5000)
-            if check_blacklist(title, snippet):
-                logger.debug(f"跳过黑名单内容: {title[:40]}")
-                continue
-            if not (check_title_is_relevant(title) or check_content_is_relevant(snippet)):
-                logger.debug(f"不满足白名单规则，跳过: {title[:40]}")
-                continue
-            with report_lock:
-                if href in processed_urls:
-                    continue
-                processed_urls.add(href)
-            logger.warning(f"🎯 命中 [{domain}]: {title[:60]}")
-            tasks.append(asyncio.create_task(
-                download_and_analyze(href, title, domain, download_dir, id_card_dir, student_id_dir,
-                                     phone_email_dir, file_counter_state, processed_phone_email,
-                                     processed_content_hashes, collect_contacts)
-            ))
-        except PlaywrightError as e:
-            logger.error(f"处理单个搜索结果时失败: {e.name} - {e.message.splitlines()[0]}")
+            seen_titles.add(title)
+            href = await h.evaluate("el => { const a = el.closest('a'); return a ? a.href : ''; }")
+            snippet = await h.evaluate("el => { const r = el.closest('div.g, div.result, div.c-container'); return r ? r.innerText : el.innerText; }")
+            await _handle_result(page, title, href, snippet, domain, download_dir, id_card_dir,
+                                 student_id_dir, phone_email_dir, file_counter_state,
+                                 processed_urls, processed_phone_email, processed_content_hashes,
+                                 collect_contacts, tasks)
         except Exception as e:  # noqa: BLE001
-            logger.error(f"处理结果时发生未知错误: {e}")
-    return tasks, page_had_results
+            logger.debug(f"解析单条结果失败: {e}")
+    return tasks, bool(hs)
+
+
+async def extract_results_from_scrapling(resp, page, domain: str, download_dir: Path,
+                                         id_card_dir: Path, student_id_dir: Path,
+                                         phone_email_dir: Path, file_counter_state: dict,
+                                         processed_urls: set, processed_phone_email: set,
+                                         processed_content_hashes: set, collect_contacts: bool,
+                                         engine: str):
+    """从 Scrapling 响应里提取条目（绕过反爬的路径）。"""
+    tasks = []
+    entries = parse_scrapling_results(resp, engine)
+    for title, href, snippet in entries:
+        try:
+            await _handle_result(page, title, href, snippet, domain, download_dir, id_card_dir,
+                                 student_id_dir, phone_email_dir, file_counter_state,
+                                 processed_urls, processed_phone_email, processed_content_hashes,
+                                 collect_contacts, tasks)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"解析单条结果失败: {e}")
+    return tasks, bool(entries)
 
 
 async def search_worker(context, file_type: str, domain: str, pages: int, download_dir: Path,
                         id_card_dir: Path, student_id_dir: Path, phone_email_dir: Path,
                         file_counter_state: dict, processed_urls: set, processed_phone_email: set,
-                        processed_content_hashes: set, collect_contacts: bool, search_keywords: list):
+                        processed_content_hashes: set, collect_contacts: bool, search_keywords: list,
+                        engine: str = "google", use_scrapling: bool = True,
+                        show_browser: bool = False):
     page = await context.new_page()
     await page.route("**/*", lambda route: route.abort() if route.request.resource_type not in
                      ["document", "script", "xhr", "fetch"] else route.continue_())
     tasks = []
-    try:
-        await page.goto("https://www.bing.com", wait_until="domcontentloaded", timeout=30000)
-        search_box = page.locator("//*[@id='sb_form_q']")
-        await search_box.wait_for(timeout=10000)
-        for keyword in search_keywords:
+    loop = asyncio.get_running_loop()
+
+    for keyword in search_keywords:
+        await asyncio.sleep(0)
+        query = build_query(engine, domain, keyword, file_type)
+        logger.info(f"🔍 [{engine}] {query}")
+
+        for page_num in range(pages):
             await asyncio.sleep(0)
-            query = f'site:{domain} intext:"{keyword}" filetype:{file_type}'
-            logger.info(f"🔍 输入搜索语法: {query}")
-            await search_box.click()
-            await search_box.fill(query)
-            await search_box.press("Enter")
-            await asyncio.sleep(random.uniform(3, 5))
-            await page.wait_for_load_state("domcontentloaded", timeout=20000)
-            for page_num in range(pages):
-                await asyncio.sleep(0)
-                if page_num > 0:
-                    current_url = page.url.split('&first=')[0]
-                    first_val = 1 + page_num * 10
-                    new_url = f"{current_url}&first={first_val}"
+            current_tasks, page_had_results = [], False
+            try:
+                if use_scrapling and engine in ("baidu", "google"):
+                    # Scrapling 路径：绕过百度反爬
                     try:
-                        await page.goto(new_url, wait_until="domcontentloaded", timeout=20000)
-                        logger.info(f"📄 翻页到第{page_num+1}页 (first={first_val})")
-                    except PlaywrightError:
-                        logger.warning("翻页失败，可能遇到人机验证，终止该关键词扫描。")
-                        break
-                current_tasks, page_had_results = await extract_results_from_page(
-                    page, domain, download_dir, id_card_dir, student_id_dir, phone_email_dir,
-                    file_counter_state, processed_urls, processed_phone_email,
-                    processed_content_hashes, collect_contacts
-                )
-                if not page_had_results:
-                    logger.info(f"❌ 第{page_num+1}页未返回任何搜索结果，终止该关键词扫描")
-                    break
-                if not current_tasks and page_had_results:
-                    logger.info(f"ℹ️  第{page_num+1}页结果均被过滤，继续翻页...")
-                tasks.extend(current_tasks)
+                        resp = await loop.run_in_executor(
+                            None, fetch_search_page_scrapling, engine, query, page_num,
+                            proxy, not show_browser
+                        )
+                        current_tasks, page_had_results = await extract_results_from_scrapling(
+                            resp, page, domain, download_dir, id_card_dir, student_id_dir,
+                            phone_email_dir, file_counter_state, processed_urls,
+                            processed_phone_email, processed_content_hashes,
+                            collect_contacts, engine
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(f"Scrapling 抓取失败，回退 Playwright: {str(e)[:100]}")
+                        await fetch_search_page_playwright(page, engine, query, page_num)
+                        current_tasks, page_had_results = await extract_results_from_page(
+                            page, domain, download_dir, id_card_dir, student_id_dir, phone_email_dir,
+                            file_counter_state, processed_urls, processed_phone_email,
+                            processed_content_hashes, collect_contacts, engine
+                        )
+                else:
+                    await fetch_search_page_playwright(page, engine, query, page_num)
+                    current_tasks, page_had_results = await extract_results_from_page(
+                        page, domain, download_dir, id_card_dir, student_id_dir, phone_email_dir,
+                        file_counter_state, processed_urls, processed_phone_email,
+                        processed_content_hashes, collect_contacts, engine
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"搜索页处理失败 (第{page_num+1}页): {str(e)[:120]}")
+                break
+
+            if not page_had_results:
+                logger.info(f"❌ 第{page_num+1}页未返回任何结果，终止该关键词")
+                break
+            if not current_tasks and page_had_results:
+                logger.info(f"ℹ️  第{page_num+1}页结果均被过滤，继续翻页...")
+            tasks.extend(current_tasks)
             await asyncio.sleep(random.uniform(1.5, 3))
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"搜索任务失败 (类型: {file_type}): {e}")
-    finally:
-        await page.close()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+
+        await asyncio.sleep(random.uniform(1.0, 2.0))
+
+    await page.close()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def scan_domain(browser, domain: str, pages: int, show_browser: bool, proxy: str, collect_contacts: bool):
+async def scan_domain(browser, domain: str, pages: int, show_browser: bool, proxy: str,
+                      collect_contacts: bool, engine: str = "google", use_scrapling: bool = True):
     logger.info(f"\n{'='*20} 开始扫描域名: {domain} {'='*20}")
     download_dir = BASE_DIR / "downloads" / domain
     sensitive_base_dir = RESULTS_ROOT / domain
@@ -784,15 +1066,11 @@ async def scan_domain(browser, domain: str, pages: int, show_browser: bool, prox
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
             java_script_enabled=True)
         search_tasks = [
-            search_worker(context, "pdf", domain, pages, download_dir, id_card_dir, student_id_dir,
+            search_worker(context, ft, domain, pages, download_dir, id_card_dir, student_id_dir,
                           phone_email_dir, file_counter_domain, processed_urls_domain,
-                          processed_phone_email, processed_content_hashes, collect_contacts, current_search_keywords),
-            search_worker(context, "xlsx", domain, pages, download_dir, id_card_dir, student_id_dir,
-                          phone_email_dir, file_counter_domain, processed_urls_domain,
-                          processed_phone_email, processed_content_hashes, collect_contacts, current_search_keywords),
-            search_worker(context, "html", domain, pages, download_dir, id_card_dir, student_id_dir,
-                          phone_email_dir, file_counter_domain, processed_urls_domain,
-                          processed_phone_email, processed_content_hashes, collect_contacts, current_search_keywords),
+                          processed_phone_email, processed_content_hashes, collect_contacts,
+                          current_search_keywords, engine, use_scrapling, show_browser)
+            for ft in ("pdf", "xlsx", "html")
         ]
         await asyncio.gather(*search_tasks, return_exceptions=True)
         await context.close()
@@ -860,7 +1138,8 @@ async def launch_browser(p, show_browser: bool, proxy: str, browser_pref: str):
     raise last_error or PlaywrightError("没有可用的浏览器内核")
 
 
-async def async_main_logic(target_domains, pages, show_browser, proxy, collect_contacts, browser_pref="auto"):
+async def async_main_logic(target_domains, pages, show_browser, proxy, collect_contacts,
+                           browser_pref="auto", engine="google", use_scrapling=True):
     async with async_playwright() as p:
         try:
             browser = await launch_browser(p, show_browser, proxy, browser_pref)
@@ -873,10 +1152,13 @@ async def async_main_logic(target_domains, pages, show_browser, proxy, collect_c
             except Exception as install_e:  # noqa: BLE001
                 logger.critical(f"提示安装失败: {install_e}")
             return
-        logger.info(f"开始扫描（每个关键词最多扫描 {pages} 页）...")
+        logger.info(f"开始扫描（引擎: {engine}，每个关键词最多 {pages} 页）...")
+        if not ENGINE_SITE_WORKS.get(engine, True):
+            logger.warning(f"⚠️ {engine} 的 site: 语法已失效，将改用「域名当关键词」模式，结果依赖本地域名过滤")
         for domain in target_domains:
             await asyncio.sleep(0)
-            await scan_domain(browser, domain, pages, show_browser, proxy, collect_contacts)
+            await scan_domain(browser, domain, pages, show_browser, proxy, collect_contacts,
+                              engine, use_scrapling)
         await browser.close()
         logger.info("浏览器已关闭")
     print_final_report()
@@ -1107,37 +1389,51 @@ class App(ttk.Window):
 
         options_frame = ttk.Frame(controls_frame, style='Transparent.TFrame')
         options_frame.grid(row=1, column=1, columnspan=5, sticky="ew", padx=0, pady=5)
-        options_frame.grid_columnconfigure(4, weight=1)
+        options_frame.grid_columnconfigure(9, weight=1)
 
+        # --- 第一行：页数 / 搜索引擎 / 浏览器 ---
         ttk.Label(options_frame, text="搜索页数:", style='White.TLabel').grid(row=0, column=0, sticky='w')
         self.pages_var = tk.IntVar(value=3)
         self.pages_spinbox = ttk.Spinbox(options_frame, from_=1, to=20, textvariable=self.pages_var, width=5)
         self.pages_spinbox.grid(row=0, column=1, padx=(5, 15), sticky='w')
 
-        ttk.Label(options_frame, text="浏览器:", style='White.TLabel').grid(row=0, column=2, sticky='w')
+        ttk.Label(options_frame, text="搜索引擎:", style='White.TLabel').grid(row=0, column=2, sticky='w')
+        self.engine_var = tk.StringVar(value=ENGINE_CHOICES[0][0])
+        self.engine_combo = ttk.Combobox(
+            options_frame, textvariable=self.engine_var, state="readonly", width=18,
+            values=[label for label, _ in ENGINE_CHOICES]
+        )
+        self.engine_combo.grid(row=0, column=3, padx=(5, 15), sticky='w')
+
+        ttk.Label(options_frame, text="浏览器:", style='White.TLabel').grid(row=0, column=4, sticky='w')
         self.browser_var = tk.StringVar(value="自动选择")
         self.browser_combo = ttk.Combobox(
             options_frame, textvariable=self.browser_var, state="readonly", width=14,
             values=[label for label, _ in BROWSER_CHOICES]
         )
-        self.browser_combo.grid(row=0, column=3, padx=(5, 15), sticky='w')
+        self.browser_combo.grid(row=0, column=5, padx=(5, 15), sticky='w')
 
-        ttk.Label(options_frame, text="代理:", style='White.TLabel').grid(row=0, column=4, sticky='w')
+        ttk.Label(options_frame, text="代理:", style='White.TLabel').grid(row=0, column=6, sticky='w')
         self.proxy_var = tk.StringVar(value="")
         self.proxy_entry = ttk.Entry(options_frame, textvariable=self.proxy_var)
-        self.proxy_entry.grid(row=0, column=5, padx=(5, 15), sticky='ew')
+        self.proxy_entry.grid(row=0, column=7, columnspan=3, padx=(5, 15), sticky='ew')
 
+        # --- 第二行：开关 ---
         self.show_browser_var = tk.BooleanVar(value=False)
         self.show_browser_check = ttk.Checkbutton(options_frame, text="显示浏览器", variable=self.show_browser_var, bootstyle="round-toggle")
-        self.show_browser_check.grid(row=0, column=6, padx=(0, 5))
+        self.show_browser_check.grid(row=1, column=0, columnspan=2, padx=(0, 5), pady=(8, 0), sticky='w')
 
         self.verbose_var = tk.BooleanVar(value=False)
         self.verbose_check = ttk.Checkbutton(options_frame, text="显示详细信息", variable=self.verbose_var, bootstyle="round-toggle")
-        self.verbose_check.grid(row=0, column=7, padx=(0, 15))
+        self.verbose_check.grid(row=1, column=2, columnspan=2, padx=(0, 15), pady=(8, 0), sticky='w')
 
         self.collect_contacts_var = tk.BooleanVar(value=False)
         self.collect_contacts_check = ttk.Checkbutton(options_frame, text="收集联系方式", variable=self.collect_contacts_var, bootstyle="round-toggle")
-        self.collect_contacts_check.grid(row=0, column=8, padx=(0, 15))
+        self.collect_contacts_check.grid(row=1, column=4, columnspan=2, padx=(0, 15), pady=(8, 0), sticky='w')
+
+        self.scrapling_var = tk.BooleanVar(value=True)
+        self.scrapling_check = ttk.Checkbutton(options_frame, text="反爬绕过 (Scrapling)", variable=self.scrapling_var, bootstyle="round-toggle")
+        self.scrapling_check.grid(row=1, column=6, columnspan=3, padx=(0, 15), pady=(8, 0), sticky='w')
 
         log_frame = ttk.Labelframe(main_frame, text=f"日志输出   ·   结果目录: {RESULTS_ROOT}", padding="10", style='White.TLabelframe')
         log_frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
@@ -1250,8 +1546,24 @@ class App(ttk.Window):
             if not domains:
                 messagebox.showwarning("提示", "目标文件中没有有效域名。", parent=self)
                 return None
-            return domains
-        return [target_str]
+            cleaned = []
+            for d in domains:
+                nd = normalize_domain(d)
+                if nd and nd not in cleaned:
+                    cleaned.append(nd)
+            if not cleaned:
+                messagebox.showwarning("提示", "目标文件中没有有效域名。", parent=self)
+                return None
+            return cleaned
+
+        # 单个目标：允许粘贴完整 URL，自动提取裸域名
+        nd = normalize_domain(target_str)
+        if not nd:
+            messagebox.showwarning("输入错误", "无法从输入中解析出域名。", parent=self)
+            return None
+        if nd != target_str.strip().lower():
+            logger.info(f"ℹ️ 目标已规范化: {target_str} → {nd}")
+        return [nd]
 
     def _selected_browser_pref(self):
         label = self.browser_var.get()
@@ -1259,6 +1571,13 @@ class App(ttk.Window):
             if name == label:
                 return value
         return "auto"
+
+    def _selected_engine(self):
+        label = self.engine_var.get()
+        for name, value in ENGINE_CHOICES:
+            if name == label:
+                return value
+        return "google"
 
     def start_scan(self):
         target_domains = self.get_targets()
@@ -1289,6 +1608,8 @@ class App(ttk.Window):
                 self.proxy_var.get().strip(),
                 self.collect_contacts_var.get(),
                 self._selected_browser_pref(),
+                self._selected_engine(),
+                self.scrapling_var.get(),
             ),
             daemon=True
         )
@@ -1306,13 +1627,15 @@ class App(ttk.Window):
         for task in asyncio.all_tasks(loop=self.scan_loop):
             task.cancel()
 
-    def run_async_scan(self, domains, pages, show_browser, proxy, collect_contacts, browser_pref):
+    def run_async_scan(self, domains, pages, show_browser, proxy, collect_contacts,
+                       browser_pref, engine, use_scrapling):
         was_cancelled = False
         self.scan_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.scan_loop)
         try:
             self.scan_loop.run_until_complete(
-                async_main_logic(domains, pages, show_browser, proxy, collect_contacts, browser_pref)
+                async_main_logic(domains, pages, show_browser, proxy, collect_contacts,
+                                 browser_pref, engine, use_scrapling)
             )
         except asyncio.CancelledError:
             was_cancelled = True
