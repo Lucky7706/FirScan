@@ -291,6 +291,37 @@ def host_matches_domain(host: str, domain: str) -> bool:
     return host == domain or host.endswith('.' + domain)
 
 
+# 常见二级公共后缀（近似 eTLD+1 用，不依赖外部库）
+_MULTI_LABEL_SUFFIXES = {
+    "edu.cn", "com.cn", "gov.cn", "org.cn", "net.cn", "ac.cn", "mil.cn",
+    "com.hk", "edu.hk", "gov.hk", "org.hk", "net.hk", "edu.mo",
+    "com.tw", "edu.tw", "gov.tw", "org.tw", "net.tw",
+    "co.uk", "ac.uk", "gov.uk", "org.uk",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "com.au", "edu.au", "gov.au", "org.au",
+    "com.sg", "edu.sg", "gov.sg", "org.sg",
+    "com.br", "com.mx", "co.kr", "or.kr", "go.kr", "ac.kr",
+    "com.my", "edu.my", "gov.my",
+}
+
+
+def registrable_domain(host: str) -> str:
+    """把子域名归约到主域名（近似 eTLD+1）。
+
+    搜索结果往往落在兄弟子域上（搜 my.sias.edu.cn 会返回 www.sias.edu.cn），
+    所以用户输入子域名时需要能扩大到主域才搜得到。
+    """
+    host = (host or "").lower().strip('.')
+    if not host:
+        return ""
+    parts = host.split('.')
+    if len(parts) <= 2:
+        return host
+    if '.'.join(parts[-2:]) in _MULTI_LABEL_SUFFIXES:
+        return '.'.join(parts[-3:]) if len(parts) >= 3 else host
+    return '.'.join(parts[-2:])
+
+
 def check_title_is_relevant(title: str) -> bool:
     return any(keyword in title for keyword in TITLE_FILTER_KEYWORDS)
 
@@ -1705,7 +1736,15 @@ class App(ttk.Window):
             options_frame,
             text="（默认只扫 PDF + HTML：xlsx 公网少见，少扫一类可显著降低被封概率）",
             style='White.TLabel', font=(FONT_UI, 10)
-        ).grid(row=2, column=4, columnspan=6, sticky='w', padx=(5, 0), pady=(8, 0))
+        ).grid(row=2, column=4, columnspan=5, sticky='w', padx=(5, 0), pady=(8, 0))
+
+        # --- 第四行：子域名扩大到主域 ---
+        self.expand_root_var = tk.BooleanVar(value=True)
+        self.expand_root_check = ttk.Checkbutton(
+            options_frame, text="子域名扩大到主域（搜 my.x.edu.cn 会连 x.edu.cn 一起扫）",
+            variable=self.expand_root_var, bootstyle="round-toggle"
+        )
+        self.expand_root_check.grid(row=2, column=9, padx=(0, 0), pady=(8, 0), sticky='w')
 
         log_frame = ttk.Labelframe(main_frame, text=f"日志输出   ·   结果目录: {RESULTS_ROOT}", padding="10", style='White.TLabelframe')
         log_frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
@@ -1801,6 +1840,20 @@ class App(ttk.Window):
                 raise
         raise UnicodeDecodeError("unknown", b"", 0, 1, "无法识别文件编码")
 
+    def _expand_to_root(self, host: str) -> str:
+        """子域名 → 主域名。比如 my.sias.edu.cn → sias.edu.cn。
+
+        搜索引擎返回的结果往往在兄弟子域（www.sias.edu.cn 等）上，
+        只按 my.sias.edu.cn 过滤会把结果全丢掉。
+        """
+        if not getattr(self, "expand_root_var", None) or not self.expand_root_var.get():
+            return host
+        root = registrable_domain(host)
+        if root and root != host:
+            logger.info(f"ℹ️ 子域名已扩大到主域: {host} → {root}（含所有子域）")
+            return root
+        return host
+
     def get_targets(self):
         target_str = self.target_var.get().strip()
         if not target_str or target_str == self.placeholder_text:
@@ -1821,6 +1874,8 @@ class App(ttk.Window):
             cleaned = []
             for d in domains:
                 nd = normalize_domain(d)
+                if nd:
+                    nd = self._expand_to_root(nd)
                 if nd and nd not in cleaned:
                     cleaned.append(nd)
             if not cleaned:
@@ -1835,6 +1890,7 @@ class App(ttk.Window):
             return None
         if nd != target_str.strip().lower():
             logger.info(f"ℹ️ 目标已规范化: {target_str} → {nd}")
+        nd = self._expand_to_root(nd)
         return [nd]
 
     def _selected_browser_pref(self):
