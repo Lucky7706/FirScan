@@ -672,10 +672,15 @@ def process_file(file_path: Path, title: str, url: str, domain: str, id_card_dir
     else:
         logger.info(f"✅ 无敏感信息 [{domain}]: {file_path.name}")
         try:
-            if file_path.exists():
-                file_path.unlink()
+            # 未命中的文件不删除，归档到同级「未命中」文件夹，方便回看排查
+            miss_dir = id_card_dir.parent / "未命中"
+            miss_dir.mkdir(parents=True, exist_ok=True)
+            dst = miss_dir / file_path.name
+            if dst.exists():
+                dst = miss_dir / f"{file_path.stem}_{int(time.time())}{file_path.suffix}"
+            file_path.rename(dst)
         except Exception as e:  # noqa: BLE001
-            logger.error(f"删除非敏感文件失败: {e}")
+            logger.error(f"归档未命中文件失败: {e}")
 
 
 def sanitize_name(name: str) -> str:
@@ -1322,7 +1327,8 @@ async def scan_domain(browser, domain: str, pages: int, show_browser: bool, prox
     id_card_dir = sensitive_base_dir / "身份证"
     student_id_dir = sensitive_base_dir / "学号"
     phone_email_dir = sensitive_base_dir / "手机号和邮箱"
-    for dir_path in [download_dir, id_card_dir, student_id_dir, phone_email_dir]:
+    miss_dir = sensitive_base_dir / "未命中"
+    for dir_path in [download_dir, id_card_dir, student_id_dir, phone_email_dir, miss_dir]:
         dir_path.mkdir(parents=True, exist_ok=True)
     with report_lock:
         domain_reports[domain] = []
