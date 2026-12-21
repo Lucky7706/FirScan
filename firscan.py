@@ -763,6 +763,14 @@ async def fetch_search_page_playwright(page, engine: str, query: str, page_num: 
 
 BROWSER_PROFILE_DIR = CONFIG_DIR / "browser_profile"
 
+# Scrapling 的持久化 profile 是「单实例」的：同一个 user_data_dir 不能被两个浏览器
+# 进程同时打开（Chrome 会报 ProcessSingleton 错误）。扫描时 pdf/xlsx/html 三个
+# worker 并发跑，因此这里用一把全局锁让 Scrapling 抓取串行化。
+_SCRAPLING_LOCK = threading.Lock()
+
+# 连续被反爬拦截的次数，用于触发退避
+_blocked_streak = {"count": 0}
+
 
 def is_blocked_page(text: str) -> bool:
     """判断返回的是不是反爬验证页而不是真实结果。"""
@@ -801,14 +809,22 @@ def fetch_search_page_scrapling(engine: str, query: str, page_num: int, proxy: s
     if proxy:
         kwargs["proxy"] = proxy
 
-    resp = StealthyFetcher.fetch(url, **kwargs)
+    # 串行化：持久化 profile 不能被并发打开
+    with _SCRAPLING_LOCK:
+        # 连续被拦时先退避一会儿，别继续硬撞
+        if _blocked_streak["count"] > 0:
+            backoff = min(4 * _blocked_streak["count"], 30)
+            time.sleep(backoff)
+        resp = StealthyFetcher.fetch(url, **kwargs)
 
     text = resp.get_all_text() or ""
     if is_blocked_page(text):
+        _blocked_streak["count"] += 1
         raise RuntimeError(
-            f"{engine} 返回了反爬验证页（IP 可能已被标记）。"
-            "建议配置代理，或稍后重试。"
+            f"{engine} 返回了反爬验证页（连续第 {_blocked_streak['count']} 次）。"
+            "出口 IP 可能已被标记，建议配置代理或稍后重试。"
         )
+    _blocked_streak["count"] = 0
     return resp
 
 
@@ -974,7 +990,7 @@ async def search_worker(context, file_type: str, domain: str, pages: int, downlo
                         file_counter_state: dict, processed_urls: set, processed_phone_email: set,
                         processed_content_hashes: set, collect_contacts: bool, search_keywords: list,
                         engine: str = "google", use_scrapling: bool = True,
-                        show_browser: bool = False):
+                        show_browser: bool = False, proxy: str = ""):
     page = await context.new_page()
     await page.route("**/*", lambda route: route.abort() if route.request.resource_type not in
                      ["document", "script", "xhr", "fetch"] else route.continue_())
@@ -1069,7 +1085,7 @@ async def scan_domain(browser, domain: str, pages: int, show_browser: bool, prox
             search_worker(context, ft, domain, pages, download_dir, id_card_dir, student_id_dir,
                           phone_email_dir, file_counter_domain, processed_urls_domain,
                           processed_phone_email, processed_content_hashes, collect_contacts,
-                          current_search_keywords, engine, use_scrapling, show_browser)
+                          current_search_keywords, engine, use_scrapling, show_browser, proxy)
             for ft in ("pdf", "xlsx", "html")
         ]
         await asyncio.gather(*search_tasks, return_exceptions=True)
