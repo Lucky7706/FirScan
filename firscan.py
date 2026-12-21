@@ -356,8 +356,33 @@ def is_valid_id_last6(id_str: str) -> bool:
     return isinstance(id_str, str) and bool(ID_LAST6_REGEX.fullmatch(id_str))
 
 
-def is_valid_student_id_format(id_str: str) -> bool:
-    return isinstance(id_str, str) and bool(STUDENT_ID_FORMAT_REGEX.fullmatch(id_str)) and '*' not in id_str
+# 「姓名 + 长数字」模式里的假阳性来源：ICP 备案号、电话号码、邮编、组织机构代码等。
+# 实测 sias.edu.cn 首页的「公网安备 41018402000137」会被误判成「姓名+学号」。
+STUDENT_ID_CONTEXT_BLACKLIST = (
+    "公网安备", "公安备案", "ICP", "icp", "备案号", "备号",
+    "邮编", "邮政编码", "电话", "传真", "热线", "客服",
+    "统一社会信用代码", "组织机构代码", "登记号", "许可证",
+    "Copyright", "copyright", "版权",
+)
+
+
+def is_valid_student_id_format(id_str: str, context: str = "") -> bool:
+    """校验学号格式。
+
+    context 传入匹配到的前缀文字（如「公网安备」），用于排除备案号之类的噪声。
+    """
+    if not isinstance(id_str, str):
+        return False
+    if not STUDENT_ID_FORMAT_REGEX.fullmatch(id_str):
+        return False
+    if '*' in id_str:
+        return False
+    # 13 位以上且以 4101 开头的多为公安备案号，排除
+    if len(id_str) >= 14 and id_str.startswith("4101"):
+        return False
+    if context and any(b in context for b in STUDENT_ID_CONTEXT_BLACKLIST):
+        return False
+    return True
 
 
 def extract_pdf_ids(file_path: Path, collect_contacts: bool) -> tuple[dict, dict, dict, list]:
@@ -407,7 +432,7 @@ def extract_pdf_ids(file_path: Path, collect_contacts: bool) -> tuple[dict, dict
                     if is_valid_student_id_format(match.group(1)):
                         student_ids[f"第{page_num}页-文本"] = student_ids.get(f"第{page_num}页-文本", 0) + 1
                 for match in PDF_NAME_STUDENT_ID_REGEX.finditer(text):
-                    if is_valid_student_id_format(match.group(2)):
+                    if is_valid_student_id_format(match.group(2), match.group(1)):
                         student_ids[f"第{page_num}页-文本(姓名+学号)"] = student_ids.get(f"第{page_num}页-文本(姓名+学号)", 0) + 1
 
                 if collect_contacts:
@@ -544,7 +569,8 @@ def extract_html_ids(file_path: Path, collect_contacts: bool) -> tuple[dict, dic
                     student_ids["页面文本"] = student_ids.get("页面文本", 0) + 1
 
             name_sid_matches = PDF_NAME_STUDENT_ID_REGEX.findall(text)
-            valid_student_ids_from_regex = [sid for name, sid in name_sid_matches if is_valid_student_id_format(sid)]
+            valid_student_ids_from_regex = [sid for name, sid in name_sid_matches
+                                            if is_valid_student_id_format(sid, name)]
             if valid_student_ids_from_regex:
                 student_ids["页面文本(姓名+学号)"] = student_ids.get("页面文本(姓名+学号)", 0) + len(valid_student_ids_from_regex)
 
@@ -718,11 +744,23 @@ async def download_and_analyze(url: str, title: str, domain: str, download_dir: 
 #   Google —— site: 语法有效，直连可用（国内网络可能需要代理）
 # 因此默认引擎为 Google，百度作为备选，Bing 保留但标记为不推荐。
 
+# 引擎能力实测（2026-12 于中国大陆直连环境）：
+#   google  site: ✓  反爬 中（IP 限流）    需要代理
+#   baidu   site: ✓  反爬 高（封得很快）   国内首选
+#   sogou   site: ✗  反爬 低              国内可用，只认裸域名当关键词
+#   yandex  site: ✓  反爬 低              国内可访问
+#   bing    site: ✗  反爬 无              语法已废弃
 ENGINE_CHOICES = [
-    ("Google（推荐）", "google"),
-    ("百度（需 Scrapling）", "baidu"),
+    ("全部引擎（推荐）", "all"),
+    ("Google", "google"),
+    ("百度", "baidu"),
+    ("搜狗", "sogou"),
+    ("Yandex", "yandex"),
     ("Bing（语法已失效）", "bing"),
 ]
+
+# 「全部引擎」模式下依次尝试的顺序：先国内可用的，再需要代理的
+ENGINE_FALLBACK_ORDER = ["sogou", "baidu", "yandex", "google", "bing"]
 
 # 默认只扫 PDF 和 HTML：
 #   - 绝大多数含个人信息的公示表是 PDF，网页表格是 HTML
@@ -736,7 +774,13 @@ REQUEST_DELAY = (8.0, 15.0)
 REQUEST_DELAY_FAST = (1.5, 3.0)
 
 # 各引擎的 site: 语法是否还能正常工作
-ENGINE_SITE_WORKS = {"google": True, "baidu": True, "bing": False}
+ENGINE_SITE_WORKS = {
+    "google": True,
+    "baidu": True,
+    "yandex": True,
+    "sogou": False,   # 实测传 site: 会返回 0 结果，只能把域名当普通关键词
+    "bing": False,    # 语法已废弃
+}
 
 UA_DESKTOP = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
               "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -760,8 +804,17 @@ def engine_search_url(engine: str, query: str, page_num: int) -> str:
         return f"https://www.google.com/search?q={q}&num=20&start={page_num * 10}"
     if engine == "baidu":
         return f"https://www.baidu.com/s?wd={q}&pn={page_num * 10}"
+    if engine == "sogou":
+        return f"https://www.sogou.com/web?query={q}&page={page_num + 1}"
+    if engine == "yandex":
+        return f"https://yandex.com/search/?text={q}&p={page_num}"
     # bing
     return f"https://www.bing.com/search?q={q}&first={page_num * 10 + 1}"
+
+
+def engine_needs_proxy(engine: str) -> bool:
+    """Google 在国内容易连不上，其余引擎国内可直连。"""
+    return engine == "google"
 
 
 async def fetch_search_page_playwright(page, engine: str, query: str, page_num: int):
@@ -840,30 +893,65 @@ def fetch_search_page_scrapling(engine: str, query: str, page_num: int, proxy: s
 
 
 def parse_scrapling_results(resp, engine: str) -> list:
-    """从 Scrapling 的响应里提取 (title, href, snippet)。"""
+    """从 Scrapling 的响应里提取 (title, href, snippet)。
+
+    各引擎的 DOM 结构差异很大，这里按引擎分别取：
+      baidu  —— h3 > a，href 是 /link?url= 跳转
+      sogou  —— h3 > a，href 直接是目标地址
+      yandex —— 标题在 a 里，用 h2 或 .OrganicTitle
+      google —— h3 的祖先 a，href 是 /url?q= 跳转
+    """
     out = []
-    if engine == "baidu":
+    seen = set()
+
+    def add(title, href):
+        title = (title or "").strip()
+        href = (href or "").strip()
+        if not title or not href or href.startswith("#"):
+            return
+        key = (title[:60], href[:120])
+        if key in seen:
+            return
+        seen.add(key)
+        out.append((title, href, title))
+
+    if engine in ("baidu", "sogou"):
         for h3 in resp.css('h3'):
-            a = h3.css_first('a')
-            if not a:
-                continue
-            href = a.attrib.get('href', '')
-            title = h3.get_all_text().strip()
-            if href and title:
-                out.append((title, href, title))
+            a = h3.css('a')
+            if a:
+                add(h3.get_all_text(), a[0].attrib.get('href', ''))
+        # 搜狗部分结果是 a > h3 结构
+        if not out:
+            for a in resp.css('a'):
+                href = a.attrib.get('href', '')
+                if 'sogou.com' in href or not href.startswith('http'):
+                    continue
+                txt = a.get_all_text().strip()
+                if len(txt) > 4:
+                    add(txt, href)
+    elif engine == "yandex":
+        for h2 in resp.css('h2'):
+            a = h2.css('a')
+            target = a[0] if a else h2
+            add(h2.get_all_text(), target.attrib.get('href', ''))
+        if not out:
+            for a in resp.css('a'):
+                href = a.attrib.get('href', '')
+                if not href.startswith('http') or 'yandex' in href:
+                    continue
+                txt = a.get_all_text().strip()
+                if len(txt) > 6:
+                    add(txt, href)
     else:  # google
         for h3 in resp.css('h3'):
-            parent = h3.parent
             href = ''
             try:
-                a = h3.css_first('xpath=ancestor::a[1]')
-                if a:
+                a = h3.find_ancestor(lambda e: e.tag == 'a') if hasattr(h3, 'find_ancestor') else None
+                if a is not None:
                     href = a.attrib.get('href', '')
             except Exception:  # noqa: BLE001
-                pass
-            title = h3.get_all_text().strip()
-            if href and title:
-                out.append((title, href, title))
+                href = ''
+            add(h3.get_all_text(), href)
     return out
 
 
@@ -1000,67 +1088,94 @@ async def search_worker(context, file_type: str, domain: str, pages: int, downlo
                         id_card_dir: Path, student_id_dir: Path, phone_email_dir: Path,
                         file_counter_state: dict, processed_urls: set, processed_phone_email: set,
                         processed_content_hashes: set, collect_contacts: bool, search_keywords: list,
-                        engine: str = "google", use_scrapling: bool = True,
+                        engine: str = "all", use_scrapling: bool = True,
                         show_browser: bool = False, proxy: str = ""):
     page = await context.new_page()
     await page.route("**/*", lambda route: route.abort() if route.request.resource_type not in
                      ["document", "script", "xhr", "fetch"] else route.continue_())
     tasks = []
     loop = asyncio.get_running_loop()
-    # 百度反爬最狠，放慢节奏；Google 可以快一些
-    delay = REQUEST_DELAY if engine == "baidu" else REQUEST_DELAY_FAST
+
+    # 决定本次要用哪些引擎
+    if engine == "all":
+        engines = list(ENGINE_FALLBACK_ORDER)
+    else:
+        engines = [engine]
+
+    # 记录每个引擎的连续失败次数，连续失败 2 次就跳过它，避免浪费时间
+    fail_streak = {e: 0 for e in engines}
 
     for keyword in search_keywords:
         await asyncio.sleep(0)
-        query = build_query(engine, domain, keyword, file_type)
-        logger.info(f"🔍 [{engine}] {query}")
+        # 这个关键词是否已经有引擎交出了结果
+        got_results_this_keyword = False
 
-        for page_num in range(pages):
-            await asyncio.sleep(0)
-            current_tasks, page_had_results = [], False
-            try:
-                if use_scrapling and engine in ("baidu", "google"):
-                    # Scrapling 路径：绕过百度反爬
-                    try:
-                        resp = await loop.run_in_executor(
-                            None, fetch_search_page_scrapling, engine, query, page_num,
-                            proxy, not show_browser
-                        )
-                        current_tasks, page_had_results = await extract_results_from_scrapling(
-                            resp, page, domain, download_dir, id_card_dir, student_id_dir,
-                            phone_email_dir, file_counter_state, processed_urls,
-                            processed_phone_email, processed_content_hashes,
-                            collect_contacts, engine
-                        )
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning(f"Scrapling 抓取失败，回退 Playwright: {str(e)[:100]}")
-                        await fetch_search_page_playwright(page, engine, query, page_num)
+        for eng in engines:
+            if fail_streak.get(eng, 0) >= 2:
+                continue  # 这个引擎已经连续失败两次，本次扫描不再用
+            # 「全部引擎」模式下，前一个引擎已经拿到结果就不再往下试
+            if engine == "all" and got_results_this_keyword:
+                break
+            if engine == "all" and engine_needs_proxy(eng) and not proxy:
+                logger.info(f"⏭️  跳过 {eng}（需要代理，未配置）")
+                continue
+
+            query = build_query(eng, domain, keyword, file_type)
+            logger.info(f"🔍 [{eng}] {query}")
+            delay = REQUEST_DELAY if eng in ("baidu", "sogou") else REQUEST_DELAY_FAST
+            eng_failed = False
+
+            for page_num in range(pages):
+                await asyncio.sleep(0)
+                current_tasks, page_had_results = [], False
+                try:
+                    if use_scrapling and eng in ("baidu", "google", "sogou", "yandex"):
+                        try:
+                            resp = await loop.run_in_executor(
+                                None, fetch_search_page_scrapling, eng, query, page_num,
+                                proxy, not show_browser
+                            )
+                            current_tasks, page_had_results = await extract_results_from_scrapling(
+                                resp, page, domain, download_dir, id_card_dir, student_id_dir,
+                                phone_email_dir, file_counter_state, processed_urls,
+                                processed_phone_email, processed_content_hashes,
+                                collect_contacts, eng
+                            )
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning(f"[{eng}] Scrapling 失败: {str(e)[:90]}")
+                            eng_failed = True
+                            break
+                    else:
+                        await fetch_search_page_playwright(page, eng, query, page_num)
                         current_tasks, page_had_results = await extract_results_from_page(
                             page, domain, download_dir, id_card_dir, student_id_dir, phone_email_dir,
                             file_counter_state, processed_urls, processed_phone_email,
-                            processed_content_hashes, collect_contacts, engine
+                            processed_content_hashes, collect_contacts, eng
                         )
-                else:
-                    await fetch_search_page_playwright(page, engine, query, page_num)
-                    current_tasks, page_had_results = await extract_results_from_page(
-                        page, domain, download_dir, id_card_dir, student_id_dir, phone_email_dir,
-                        file_counter_state, processed_urls, processed_phone_email,
-                        processed_content_hashes, collect_contacts, engine
-                    )
-            except Exception as e:  # noqa: BLE001
-                logger.error(f"搜索页处理失败 (第{page_num+1}页): {str(e)[:120]}")
-                break
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"[{eng}] 第{page_num+1}页处理失败: {str(e)[:110]}")
+                    eng_failed = True
+                    break
 
-            if not page_had_results:
-                logger.info(f"❌ 第{page_num+1}页未返回任何结果，终止该关键词")
-                break
-            if not current_tasks and page_had_results:
-                logger.info(f"ℹ️  第{page_num+1}页结果均被过滤，继续翻页...")
-            tasks.extend(current_tasks)
-            # 页面之间也拉长间隔，减少触发反爬的概率
+                if not page_had_results:
+                    logger.info(f"❌ [{eng}] 第{page_num+1}页无结果")
+                    break
+                if current_tasks:
+                    got_results_this_keyword = True
+                elif page_had_results:
+                    logger.info(f"ℹ️  [{eng}] 第{page_num+1}页结果均被过滤，继续翻页...")
+                tasks.extend(current_tasks)
+                await asyncio.sleep(random.uniform(*delay))
+
+            # 更新该引擎的失败计数
+            if eng_failed:
+                fail_streak[eng] = fail_streak.get(eng, 0) + 1
+                if fail_streak[eng] >= 2:
+                    logger.warning(f"⚠️  {eng} 连续失败 {fail_streak[eng]} 次，本次扫描不再使用")
+            else:
+                fail_streak[eng] = 0
+
             await asyncio.sleep(random.uniform(*delay))
-
-        await asyncio.sleep(random.uniform(*delay))
 
     await page.close()
     if tasks:
@@ -1068,7 +1183,7 @@ async def search_worker(context, file_type: str, domain: str, pages: int, downlo
 
 
 async def scan_domain(browser, domain: str, pages: int, show_browser: bool, proxy: str,
-                      collect_contacts: bool, engine: str = "google", use_scrapling: bool = True,
+                      collect_contacts: bool, engine: str = "all", use_scrapling: bool = True,
                       file_types=None):
     logger.info(f"\n{'='*20} 开始扫描域名: {domain} {'='*20}")
     download_dir = BASE_DIR / "downloads" / domain
@@ -1170,7 +1285,7 @@ async def launch_browser(p, show_browser: bool, proxy: str, browser_pref: str):
 
 
 async def async_main_logic(target_domains, pages, show_browser, proxy, collect_contacts,
-                           browser_pref="auto", engine="google", use_scrapling=True,
+                           browser_pref="auto", engine="all", use_scrapling=True,
                            file_types=None):
     async with async_playwright() as p:
         try:
@@ -1186,8 +1301,10 @@ async def async_main_logic(target_domains, pages, show_browser, proxy, collect_c
             return
         fts = file_types or DEFAULT_FILE_TYPES
         logger.info(f"开始扫描（引擎: {engine}，类型: {'/'.join(fts)}，每个关键词最多 {pages} 页）...")
-        if not ENGINE_SITE_WORKS.get(engine, True):
-            logger.warning(f"⚠️ {engine} 的 site: 语法已失效，将改用「域名当关键词」模式，结果依赖本地域名过滤")
+        if engine == "all":
+            logger.info(f"引擎顺序: {' → '.join(ENGINE_FALLBACK_ORDER)}（任一引擎拿到结果即继续下一关键词）")
+        elif not ENGINE_SITE_WORKS.get(engine, True):
+            logger.warning(f"⚠️ {engine} 不支持 site: 语法，改用「域名当关键词」模式，结果依赖本地域名过滤")
         for domain in target_domains:
             await asyncio.sleep(0)
             await scan_domain(browser, domain, pages, show_browser, proxy, collect_contacts,
@@ -1625,7 +1742,7 @@ class App(ttk.Window):
         for name, value in ENGINE_CHOICES:
             if name == label:
                 return value
-        return "google"
+        return "all"
 
     def _selected_file_types(self):
         picked = [ft for ft, var in self.ft_vars.items() if var.get()]
