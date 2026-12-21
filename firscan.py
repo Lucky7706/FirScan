@@ -835,6 +835,69 @@ _SCRAPLING_LOCK = threading.Lock()
 # 连续被反爬拦截的次数，用于触发退避
 _blocked_streak = {"count": 0}
 
+# 遇到人机验证时是否打开可见浏览器让用户手动通过（GUI 开关控制，默认开）
+_manual_verify_enabled = True
+
+# 手动验证最多等多久（秒）
+MANUAL_VERIFY_TIMEOUT = 180
+
+
+def _notify_user(title: str, body: str):
+    """macOS 系统通知，提醒用户去浏览器窗口里过验证。"""
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(
+                ["osascript", "-e",
+                 f'display notification "{body}" with title "{title}" sound name "Glass"'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _manual_verify_fetch(engine: str, url: str, proxy: str = ""):
+    """打开可见浏览器窗口，让用户手动完成人机验证。
+
+    通过验证后返回该次 Response（页面已经是正常结果页）；
+    超时或未通过返回 None。
+    """
+    from scrapling.fetchers import StealthyFetcher
+
+    state = {"passed": False}
+
+    def _wait_action(page):
+        """StealthyFetcher 在页面加载完后回调，这里循环等用户把验证过掉。"""
+        deadline = time.time() + MANUAL_VERIFY_TIMEOUT
+        while time.time() < deadline:
+            try:
+                page.wait_for_timeout(1500)
+                body = page.inner_text("body") or ""
+            except Exception:  # noqa: BLE001
+                continue
+            if body and not is_blocked_page(body):
+                state["passed"] = True
+                return
+
+    kwargs = dict(
+        headless=False,
+        network_idle=True,
+        timeout=MANUAL_VERIFY_TIMEOUT * 1000 + 30000,
+        user_data_dir=str(BROWSER_PROFILE_DIR),
+        retries=1,
+        locale="zh-CN",
+        wait=800,
+        page_action=_wait_action,
+    )
+    if proxy:
+        kwargs["proxy"] = proxy
+
+    try:
+        resp = StealthyFetcher.fetch(url, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[{engine}] 手动验证窗口异常: {str(e)[:120]}")
+        return None
+    return resp if state["passed"] else None
+
 
 def fix_frozen_browser_path():
     """打包成 .app 后，patchright/playwright 会去 app 包内部找浏览器内核。
@@ -905,6 +968,22 @@ def fetch_search_page_scrapling(engine: str, query: str, page_num: int, proxy: s
     text = resp.get_all_text() or ""
     if is_blocked_page(text):
         _blocked_streak["count"] += 1
+
+        # 开了「人机验证时打开浏览器」→ 弹个可见窗口让用户自己过
+        if _manual_verify_enabled:
+            logger.warning(
+                f"🛑 [{engine}] 触发人机验证 —— 正在打开浏览器窗口，"
+                f"请在弹出的窗口中手动完成验证（最多等 {MANUAL_VERIFY_TIMEOUT} 秒）"
+            )
+            _notify_user("FirScan 需要你处理人机验证", f"{engine} 弹出了验证，请到浏览器窗口完成")
+            with _SCRAPLING_LOCK:
+                resp2 = _manual_verify_fetch(engine, url, proxy)
+            if resp2 is not None:
+                logger.info(f"✅ [{engine}] 人机验证通过，继续扫描")
+                _blocked_streak["count"] = 0
+                return resp2
+            logger.warning(f"⚠️  [{engine}] 等待人机验证超时（{MANUAL_VERIFY_TIMEOUT} 秒）")
+
         raise RuntimeError(
             f"{engine} 返回了反爬验证页（连续第 {_blocked_streak['count']} 次）。"
             "出口 IP 可能已被标记，建议配置代理或稍后重试。"
@@ -1606,6 +1685,13 @@ class App(ttk.Window):
         self.scrapling_check = ttk.Checkbutton(options_frame, text="反爬绕过 (Scrapling)", variable=self.scrapling_var, bootstyle="round-toggle")
         self.scrapling_check.grid(row=1, column=6, columnspan=3, padx=(0, 15), pady=(8, 0), sticky='w')
 
+        self.manual_verify_var = tk.BooleanVar(value=True)
+        self.manual_verify_check = ttk.Checkbutton(
+            options_frame, text="人机验证时开浏览器", variable=self.manual_verify_var,
+            bootstyle="round-toggle"
+        )
+        self.manual_verify_check.grid(row=1, column=9, padx=(0, 0), pady=(8, 0), sticky='w')
+
         # --- 第三行：文件类型 ---
         ttk.Label(options_frame, text="文件类型:", style='White.TLabel').grid(row=2, column=0, sticky='w', pady=(8, 0))
         self.ft_vars = {}
@@ -1785,9 +1871,10 @@ class App(ttk.Window):
         self.log_text.config(state="normal")
         self.log_text.delete(1.0, tk.END)
         self.log_text.config(state="disabled")
-        global domain_reports, ssl_failed_domains
+        global domain_reports, ssl_failed_domains, _manual_verify_enabled
         domain_reports = {}
         ssl_failed_domains = set()
+        _manual_verify_enabled = self.manual_verify_var.get()
 
         self.scan_thread = threading.Thread(
             target=self.run_async_scan,
