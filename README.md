@@ -212,13 +212,30 @@ pyinstaller --noconfirm --clean --windowed \
   --name "FirScan" \
   --icon assets/FirScan.icns \
   --osx-bundle-identifier "com.le7.firscan" \
-  --collect-all ttkbootstrap --collect-all pdfplumber \
+  --collect-all ttkbootstrap --collect-all pdfplumber --collect-all scrapling \
+  --collect-all browserforge --collect-all camoufox --collect-all patchright \
   --hidden-import lxml._elementpath --hidden-import html5lib \
-  --hidden-import openpyxl --hidden-import xlrd --hidden-import bs4 \
+  --hidden-import openpyxl --hidden-import xlrd --hidden-import bs4 --hidden-import curl_cffi \
   firscan.py
 ```
 
-产物在 `dist/FirScan.app`，约 300MB（主要是 Python 运行时 + pandas + lxml + Playwright）。
+产物在 `dist/FirScan.app`，约 320MB（主要是 Python 运行时 + pandas + lxml + 浏览器驱动）。
+
+### 打包后一定要自检
+
+Scrapling 这条链路在 PyInstaller 下很容易打包不全，症状是**运行期所有引擎都报 `No headers based on this input can be generated`**。所以提供了自检模式：
+
+```bash
+./dist/FirScan.app/Contents/MacOS/FirScan --selftest
+```
+
+正常输出应该是全部 `[OK]`。踩过的三个坑（都已修好，但重打包时别漏参数）：
+
+| 坑 | 症状 | 解法 |
+|---|---|---|
+| `browserforge/data/*.json` 没打进去 | `No headers based on this input can be generated` | `--collect-all browserforge` |
+| 只打包了 `playwright`，漏了 `patchright` | `No such file or directory: .../patchright/driver/node` | `--collect-all patchright`（Scrapling 底层用的是 patchright） |
+| 打包后浏览器内核路径算错 | `Executable doesn't exist at .../FirScan.app/Contents/Resources/patchright/...` | 代码里 `fix_frozen_browser_path()` 已处理，启动时指回 `~/Library/Caches/ms-playwright` |
 
 ---
 
