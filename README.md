@@ -6,7 +6,7 @@
 
 **macOS 上的信息泄露自查工具**
 
-[![Platform](https://img.shields.io/badge/platform-macOS%20arm64-black)](https://github.com/l18639872880-svg/FirScan)
+[![Platform](https://img.shields.io/badge/platform-macOS%20arm64-black)](https://github.com/Lucky7706/FirScan)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -40,7 +40,7 @@ FirScan 通过搜索引擎语法（`site:` + `filetype:`）定位某个域名下
 
 ### 方式一：下载 app（推荐）
 
-从 [Releases](https://github.com/l18639872880-svg/FirScan/releases) 下载 `FirScan.app.zip`，解压后拖进「应用程序」文件夹。
+从 [Releases](https://github.com/Lucky7706/FirScan/releases) 下载 `FirScan.app.zip`，解压后拖进「应用程序」文件夹。
 
 首次打开会被 Gatekeeper 拦下（应用未签名），右键点击图标 → **打开** → 再点一次 **打开** 即可。之后就能正常双击启动。
 
@@ -49,7 +49,7 @@ FirScan 通过搜索引擎语法（`site:` + `filetype:`）定位某个域名下
 ### 方式二：从源码运行
 
 ```bash
-git clone https://github.com/l18639872880-svg/FirScan.git
+git clone https://github.com/Lucky7706/FirScan.git
 cd FirScan
 ./run.sh
 ```
