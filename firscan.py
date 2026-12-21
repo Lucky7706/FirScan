@@ -836,6 +836,27 @@ _SCRAPLING_LOCK = threading.Lock()
 _blocked_streak = {"count": 0}
 
 
+def fix_frozen_browser_path():
+    """打包成 .app 后，patchright/playwright 会去 app 包内部找浏览器内核。
+
+    但浏览器实际安装在 ~/Library/Caches/ms-playwright（或 PLAYWRIGHT_BROWSERS_PATH
+    指定的位置）。这里显式指回去，否则会报
+    "Executable doesn't exist at .../FirScan.app/Contents/Resources/patchright/...".
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    if os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        return
+    candidates = [
+        Path.home() / "Library" / "Caches" / "ms-playwright",
+        Path.home() / ".cache" / "ms-playwright",
+    ]
+    for c in candidates:
+        if c.is_dir():
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(c)
+            return
+
+
 def is_blocked_page(text: str) -> bool:
     """判断返回的是不是反爬验证页而不是真实结果。"""
     markers = (
@@ -1862,7 +1883,59 @@ class App(ttk.Window):
             self.after(0, lambda: self.start_button.config(text="开始扫描", state="normal"))
 
 
+def run_selftest() -> int:
+    """自检：验证打包后 Scrapling / browserforge 的数据文件是否完整。
+
+    用法（针对 .app）：
+        ./FirScan.app/Contents/MacOS/FirScan --selftest
+
+    打包时容易漏掉 browserforge 的 JSON 数据文件，导致运行期报
+    "No headers based on this input can be generated"。这个自检专门盯这个问题。
+    """
+    fix_frozen_browser_path()
+    ok = True
+    print("=== FirScan 自检 ===")
+    print(f"  [..]   frozen={getattr(sys, 'frozen', False)}  "
+          f"PLAYWRIGHT_BROWSERS_PATH={os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '(未设置)')}")
+
+    # 1. 依赖能否导入
+    for mod in ("browserforge", "scrapling", "playwright", "pandas", "pdfplumber", "bs4", "lxml"):
+        try:
+            __import__(mod)
+            print(f"  [OK]   {mod}")
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            print(f"  [FAIL] {mod}: {type(e).__name__} {e}")
+
+    # 2. browserforge 数据文件是否可用（打包最容易漏的）
+    try:
+        from browserforge.headers import HeaderGenerator
+        headers = HeaderGenerator().generate()
+        print(f"  [OK]   HeaderGenerator 生成 {len(headers)} 个请求头")
+    except Exception as e:  # noqa: BLE001
+        ok = False
+        print(f"  [FAIL] HeaderGenerator: {type(e).__name__} {e}")
+        print("         → 打包时漏了 browserforge/data/*.json，请加 --collect-all browserforge")
+
+    # 3. 用 Scrapling 真的抓一个页面
+    try:
+        from scrapling.fetchers import StealthyFetcher
+        resp = StealthyFetcher.fetch("https://www.sogou.com/web?query=test",
+                                     headless=True, network_idle=True, timeout=45000,
+                                     retries=1, wait=1000)
+        print(f"  [OK]   Scrapling 抓取成功 (status={resp.status}, {len(resp.get_all_text())} 字符)")
+    except Exception as e:  # noqa: BLE001
+        ok = False
+        print(f"  [FAIL] Scrapling: {type(e).__name__} {str(e)[:160]}")
+
+    print("=== 结果:", "全部通过" if ok else "有失败项", "===")
+    return 0 if ok else 1
+
+
 def main():
+    fix_frozen_browser_path()
+    if "--selftest" in sys.argv:
+        sys.exit(run_selftest())
     load_settings()
     logging.basicConfig(level=logging.DEBUG)
     app = App()
