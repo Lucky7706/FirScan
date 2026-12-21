@@ -462,9 +462,12 @@ def extract_pdf_ids(file_path: Path, collect_contacts: bool) -> tuple[dict, dict
                 for match in PDF_STUDENT_ID_CONTEXT_REGEX.finditer(text):
                     if is_valid_student_id_format(match.group(1)):
                         student_ids[f"第{page_num}页-文本"] = student_ids.get(f"第{page_num}页-文本", 0) + 1
-                for match in PDF_NAME_STUDENT_ID_REGEX.finditer(text):
-                    if is_valid_student_id_format(match.group(2), match.group(1)):
-                        student_ids[f"第{page_num}页-文本(姓名+学号)"] = student_ids.get(f"第{page_num}页-文本(姓名+学号)", 0) + 1
+                # 「姓名+学号」是纯格式猜测，只有在文档确实提到「学号」时才启用，
+                # 否则会把页脚服务电话之类误判成学号（如 "常见问题 62600100"）。
+                if "学号" in text or "学生证号" in text:
+                    for match in PDF_NAME_STUDENT_ID_REGEX.finditer(text):
+                        if is_valid_student_id_format(match.group(2), match.group(1)):
+                            student_ids[f"第{page_num}页-文本(姓名+学号)"] = student_ids.get(f"第{page_num}页-文本(姓名+学号)", 0) + 1
 
                 if collect_contacts:
                     for match in NAME_PHONE_REGEX.finditer(text):
@@ -599,11 +602,14 @@ def extract_html_ids(file_path: Path, collect_contacts: bool) -> tuple[dict, dic
                 if is_valid_student_id_format(match.group(1)):
                     student_ids["页面文本"] = student_ids.get("页面文本", 0) + 1
 
-            name_sid_matches = PDF_NAME_STUDENT_ID_REGEX.findall(text)
-            valid_student_ids_from_regex = [sid for name, sid in name_sid_matches
-                                            if is_valid_student_id_format(sid, name)]
-            if valid_student_ids_from_regex:
-                student_ids["页面文本(姓名+学号)"] = student_ids.get("页面文本(姓名+学号)", 0) + len(valid_student_ids_from_regex)
+            # 「姓名+学号」是纯格式猜测，只有在页面确实提到「学号」时才启用，
+            # 否则会把页脚服务电话误判成学号（如 "常见问题 62600100"）。
+            if "学号" in text or "学生证号" in text:
+                name_sid_matches = PDF_NAME_STUDENT_ID_REGEX.findall(text)
+                valid_student_ids_from_regex = [sid for name, sid in name_sid_matches
+                                                if is_valid_student_id_format(sid, name)]
+                if valid_student_ids_from_regex:
+                    student_ids["页面文本(姓名+学号)"] = student_ids.get("页面文本(姓名+学号)", 0) + len(valid_student_ids_from_regex)
 
             if collect_contacts:
                 for match in NAME_PHONE_REGEX.finditer(text):
